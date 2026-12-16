@@ -1,0 +1,26 @@
+name: Extended JetStream load
+
+on:
+  schedule:
+    - cron: '17 3 * * 0' # Sundays at 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify delivery and acknowledgments for 100,000 messages per mode
+        env:
+          NATSJS_LOAD_MESSAGES: '100000'
+          NATSJS_LOAD_TIMEOUT: 6m
+        run: go test -race -v -count=1 -timeout=15m -run '^TestSustained$' ./...

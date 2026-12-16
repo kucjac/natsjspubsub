@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then
+            printf 'Run gofmt on these files\n%s\n' "$files"
+            exit 1
+          fi
+      - name: Check modules
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+      - name: Vet and lint
+        run: |
+          go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=all ./...
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Run all tests including Go Cloud conformance and cluster recovery
+        run: go test -race -shuffle=on -count=1 -timeout=8m -coverprofile=coverage.out ./...
+      - name: Summarize coverage
+        run: |
+          go tool cover -func=coverage.out | tee coverage.txt
+          tail -n 1 coverage.txt >> "$GITHUB_STEP_SUMMARY"
