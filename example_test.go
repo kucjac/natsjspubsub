@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified for the standalone natsjspubsub JetStream driver.
 
 package natsjspubsub_test
 
@@ -25,8 +27,6 @@ import (
 )
 
 func ExampleOpenTopic() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
 	natsConn, err := nats.Connect("nats://nats.example.com")
@@ -48,8 +48,6 @@ func ExampleOpenTopic() {
 }
 
 func ExampleOpenPullSubscription() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
 	natsConn, err := nats.Connect("nats://nats.example.com")
@@ -75,8 +73,6 @@ func ExampleOpenPullSubscription() {
 }
 
 func ExampleOpenPushSubscription() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
 	natsConn, err := nats.Connect("nats://nats.example.com")
@@ -101,15 +97,9 @@ func ExampleOpenPushSubscription() {
 }
 
 func Example_openTopicFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenTopic creates a *pubsub.Topic from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and send messages with subject "example.mysubject".
-	topic, err := pubsub.OpenTopic(ctx, "nats://example.mysubject")
+	topic, err := pubsub.OpenTopic(ctx, "natsjs://example.mysubject")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -117,15 +107,9 @@ func Example_openTopicFromURL() {
 }
 
 func Example_openPullSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject".
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=pull&durablename=foo")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=pull&durablename=foo")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -133,15 +117,9 @@ func Example_openPullSubscriptionFromURL() {
 }
 
 func Example_openBindPullSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject".
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=pull&durablename=foo&bind=stream&bind=foo")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=pull&durablename=foo&bind=stream&bind=foo")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -149,15 +127,9 @@ func Example_openBindPullSubscriptionFromURL() {
 }
 
 func Example_openMaxRequestBatchPullSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject".
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=pull&durablename=foo&bind=maxrequestbatch=10")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=pull&durablename=foo&maxrequestbatch=10")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -165,15 +137,9 @@ func Example_openMaxRequestBatchPullSubscriptionFromURL() {
 }
 
 func Example_openBindStreamPullSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject".
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=pull&durablename=foo&bindstream=stream")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=pull&durablename=foo&bindstream=stream")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -181,15 +147,9 @@ func Example_openBindStreamPullSubscriptionFromURL() {
 }
 
 func Example_openDeliveryGroupPushSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject".
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=push&deliverygroup=foo")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=push&deliverygroup=foo")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -197,16 +157,9 @@ func Example_openDeliveryGroupPushSubscriptionFromURL() {
 }
 
 func Example_openPushSubscriptionFromURL() {
-	// PRAGMA: This example is used on gocloud.dev; PRAGMA comments adjust how it is shown and can be ignored.
-	// PRAGMA: On gocloud.dev, add a blank import: _ "gocloud.dev/pubsub/natsjspubsub"
-	// PRAGMA: On gocloud.dev, hide lines until the next blank line.
 	ctx := context.Background()
 
-	// pubsub.OpenPullSubscription creates a *pubsub.Subscription from a URL.
-	// This URL will Dial the NATS server at the URL in the environment variable
-	// NATS_SERVER_URL and receive messages with subject "example.mysubject"
-	// This URL will be parsed and the queue attribute will be used as the Queue parameter when creating the NATS Subscription.
-	subscription, err := pubsub.OpenSubscription(ctx, "nats://example.mysubject?mode=push")
+	subscription, err := pubsub.OpenSubscription(ctx, "natsjs://example.mysubject?mode=push")
 	if err != nil {
 		log.Fatal(err)
 	}

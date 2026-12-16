@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified for the standalone natsjspubsub JetStream driver.
 
 package natsjspubsub
 
@@ -19,9 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"gocloud.dev/gcerrors"
@@ -33,10 +35,6 @@ import (
 	gnatsd "github.com/nats-io/nats-server/v2/test"
 )
 
-const (
-	benchPort = 9222
-)
-
 type harness struct {
 	s    *server.Server
 	nc   *nats.Conn
@@ -44,72 +42,39 @@ type harness struct {
 	mode SubscriptionMode
 }
 
-const (
-	testPort = 11223
-)
-
 var streamTopicNameReplacer = strings.NewReplacer("/", "")
 
-func newHarness(ctx context.Context, t *testing.T) (drivertest.Harness, error) {
-	opts := gnatsd.DefaultTestOptions
-	opts.Port = testPort
-	opts.NoLog = false
-	opts.JetStream = true
-	opts.Debug = true
-	opts.Trace = true
-	s := gnatsd.RunServer(&opts)
-
-	nc, err := nats.Connect(fmt.Sprintf("nats://127.0.0.1:%d", testPort))
-	if err != nil {
-		return nil, err
-	}
-
-	js, err := nc.JetStream()
-	if err != nil {
-		return nil, err
-	}
-
-	streamName := streamTopicNameReplacer.Replace(t.Name())
-	_, err = js.AddStream(&nats.StreamConfig{Name: streamName, Subjects: []string{streamName}, Storage: nats.MemoryStorage})
-	if err != nil {
-		t.Logf("creating stream failed: %v - %s", err, streamName)
-		return nil, err
-	}
-	_, err = js.AddConsumer(streamName, &nats.ConsumerConfig{
-		Durable:         streamName,
-		MaxRequestBatch: 10,
-	})
-
-	return &harness{s: s, js: js}, nil
+func newHarness(_ context.Context, t *testing.T) (drivertest.Harness, error) {
+	return startHarness(t, SubscriptionModePull), nil
 }
 
-func newHarnessPush(ctx context.Context, t *testing.T) (drivertest.Harness, error) {
+func newHarnessPush(_ context.Context, t *testing.T) (drivertest.Harness, error) {
+	return startHarness(t, SubscriptionModePush), nil
+}
+
+func startHarness(t testing.TB, mode SubscriptionMode) *harness {
+	t.Helper()
 	opts := gnatsd.DefaultTestOptions
-	opts.Port = testPort
-	opts.NoLog = false
+	opts.Host = "127.0.0.1"
+	opts.Port = -1
 	opts.JetStream = true
-	opts.Debug = true
-	opts.Trace = true
+	opts.StoreDir = t.TempDir()
 	s := gnatsd.RunServer(&opts)
-
-	nc, err := nats.Connect(fmt.Sprintf("nats://127.0.0.1:%d", testPort))
+	t.Cleanup(s.Shutdown)
+	nc, err := nats.Connect(s.ClientURL())
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
-
+	t.Cleanup(nc.Close)
 	js, err := nc.JetStream()
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
-
-	streamName := streamTopicNameReplacer.Replace(t.Name())
-	_, err = js.AddStream(&nats.StreamConfig{Name: streamName, Subjects: []string{streamName}, Storage: nats.MemoryStorage})
-	if err != nil {
-		t.Logf("creating stream failed: %v - %s", err, streamName)
-		return nil, err
+	name := streamTopicNameReplacer.Replace(t.Name())
+	if err := createStreamIfNotExists(js, name); err != nil {
+		t.Fatal(err)
 	}
-
-	return &harness{s: s, js: js, mode: SubscriptionModePush}, nil
+	return &harness{s: s, nc: nc, js: js, mode: mode}
 }
 
 func (h *harness) CreateTopic(ctx context.Context, testName string) (driver.Topic, func(), error) {
@@ -122,8 +87,7 @@ func (h *harness) CreateTopic(ctx context.Context, testName string) (driver.Topi
 }
 
 func (h *harness) MakeNonexistentTopic(ctx context.Context) (driver.Topic, error) {
-	// A nil *topic behaves like a nonexistent topic.
-	return (*topic)(nil), nil
+	return openTopic(h.js, "missing")
 }
 
 func (h *harness) CreateSubscription(ctx context.Context, dt driver.Topic, testName string) (driver.Subscription, func(), error) {
@@ -135,36 +99,23 @@ func (h *harness) CreateSubscription(ctx context.Context, dt driver.Topic, testN
 		return nil, nil, err
 	}
 
-	cleanup := func() {
-		var sub *nats.Subscription
-		if ds.As(&sub) {
-			sub.Unsubscribe()
-		}
-	}
-	return ds, cleanup, nil
-}
-
-func (h *harness) CreateDeliveryGroupSubscription(ctx context.Context, dt driver.Topic, testName string) (driver.Subscription, func(), error) {
-	ds, err := openSubscription(h.js, streamTopicNameReplacer.Replace(testName), &SubscriptionOptions{
-		PushOptions: PushSubscriptionOptions{
-			DeliveryGroup: testName,
-		},
-		Mode: SubscriptionModePush,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	cleanup := func() {
-		var sub *nats.Subscription
-		if ds.As(&sub) {
-			sub.Unsubscribe()
-		}
-	}
-	return ds, cleanup, nil
+	return ds, func() {}, nil
 }
 
 func (h *harness) MakeNonexistentSubscription(ctx context.Context) (driver.Subscription, func(), error) {
-	return (*subscription)(nil), func() {}, nil
+	// Opening a missing stream fails eagerly. Remove a real consumer before Receive.
+	const subject = "removed"
+	if err := createStreamIfNotExists(h.js, subject); err != nil {
+		return nil, nil, err
+	}
+	ds, err := openSubscription(h.js, subject, &SubscriptionOptions{Mode: h.mode})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ds.(*subscription).sub.Unsubscribe(); err != nil {
+		return nil, nil, err
+	}
+	return ds, func() {}, nil
 }
 
 func (h *harness) Close() {
@@ -172,29 +123,29 @@ func (h *harness) Close() {
 	h.s.Shutdown()
 }
 
-func (h *harness) MaxBatchSizes() (int, int) { return 1, 1 }
+func (h *harness) MaxBatchSizes() (int, int) { return 0, 0 }
 
 func (*harness) SupportsMultipleSubscriptions() bool { return true }
 
-type natsPullAsTest struct{}
+type natsAsTest struct{}
 
-func (natsPullAsTest) Name() string {
-	return "nats:js test"
+func (natsAsTest) Name() string {
+	return "JetStream"
 }
 
-func (natsPullAsTest) TopicCheck(topic *pubsub.Topic) error {
+func (natsAsTest) TopicCheck(topic *pubsub.Topic) error {
 	var c2 nats.JetStream
 	if !topic.As(&c2) {
-		return fmt.Errorf("cast succeeded for %T, want failure", &c2)
+		return fmt.Errorf("cast failed for %T", &c2)
 	}
 	var c3 *nats.JetStream
 	if topic.As(&c3) {
-		return fmt.Errorf("cast failed for %T", &c3)
+		return fmt.Errorf("cast succeeded for %T, want failure", &c3)
 	}
 	return nil
 }
 
-func (natsPullAsTest) SubscriptionCheck(sub *pubsub.Subscription) error {
+func (natsAsTest) SubscriptionCheck(sub *pubsub.Subscription) error {
 	var c2 nats.Subscription
 	if sub.As(&c2) {
 		return fmt.Errorf("cast succeeded for %T, want failure", &c2)
@@ -206,7 +157,7 @@ func (natsPullAsTest) SubscriptionCheck(sub *pubsub.Subscription) error {
 	return nil
 }
 
-func (natsPullAsTest) TopicErrorCheck(t *pubsub.Topic, err error) error {
+func (natsAsTest) TopicErrorCheck(t *pubsub.Topic, err error) error {
 	var dummy string
 	if t.ErrorAs(err, &dummy) {
 		return fmt.Errorf("cast succeeded for %T, want failure", &dummy)
@@ -214,7 +165,7 @@ func (natsPullAsTest) TopicErrorCheck(t *pubsub.Topic, err error) error {
 	return nil
 }
 
-func (natsPullAsTest) SubscriptionErrorCheck(s *pubsub.Subscription, err error) error {
+func (natsAsTest) SubscriptionErrorCheck(s *pubsub.Subscription, err error) error {
 	var dummy string
 	if s.ErrorAs(err, &dummy) {
 		return fmt.Errorf("cast succeeded for %T, want failure", &dummy)
@@ -222,7 +173,7 @@ func (natsPullAsTest) SubscriptionErrorCheck(s *pubsub.Subscription, err error) 
 	return nil
 }
 
-func (natsPullAsTest) MessageCheck(m *pubsub.Message) error {
+func (natsAsTest) MessageCheck(m *pubsub.Message) error {
 	var pm nats.Msg
 	if m.As(&pm) {
 		return fmt.Errorf("cast succeeded for %T, want failure", &pm)
@@ -234,7 +185,7 @@ func (natsPullAsTest) MessageCheck(m *pubsub.Message) error {
 	return nil
 }
 
-func (natsPullAsTest) BeforeSend(as func(interface{}) bool) error {
+func (natsAsTest) BeforeSend(as func(interface{}) bool) error {
 	var pm *nats.Msg
 	if !as(&pm) {
 		return fmt.Errorf("cast failed for %T", &pm)
@@ -242,7 +193,7 @@ func (natsPullAsTest) BeforeSend(as func(interface{}) bool) error {
 	return nil
 }
 
-func (natsPullAsTest) AfterSend(as func(interface{}) bool) error {
+func (natsAsTest) AfterSend(as func(interface{}) bool) error {
 	var ack *nats.PubAck
 	if !as(&ack) {
 		return fmt.Errorf("cast failed for %T", &ack)
@@ -251,35 +202,23 @@ func (natsPullAsTest) AfterSend(as func(interface{}) bool) error {
 }
 
 func TestConformancePull(t *testing.T) {
-	asTests := []drivertest.AsTest{natsPullAsTest{}}
+	asTests := []drivertest.AsTest{natsAsTest{}}
 	drivertest.RunConformanceTests(t, newHarness, asTests)
 }
 
 func TestConformancePush(t *testing.T) {
-	asTests := []drivertest.AsTest{natsPullAsTest{}}
+	asTests := []drivertest.AsTest{natsAsTest{}}
 	drivertest.RunConformanceTests(t, newHarnessPush, asTests)
 }
 
-// These are natspubsub specific to increase coverage.
-
-// If we only send a body we should be able to get that from a direct NATS subscriber.
+// Distinct payloads ensure the second receive cannot pass by replaying the first publish.
 func TestInteropWithDirectNATS(t *testing.T) {
-	ctx := context.Background()
-	dh, err := newHarness(ctx, t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dh.Close()
-	conn := dh.(*harness).js
-
-	const topic = "foo"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn := startHarness(t, SubscriptionModePull).js
+	topic := t.Name()
 	body := []byte("hello")
-
-	js := dh.(*harness).js
-
 	const consumer = "consumer"
-
-	js.AddStream(&nats.StreamConfig{Name: topic, Subjects: []string{topic}})
 
 	// Send a message using Go CDK and receive it using NATS directly.
 	pt, err := OpenTopic(conn, topic, nil)
@@ -287,13 +226,16 @@ func TestInteropWithDirectNATS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pt.Shutdown(ctx)
-	nsub, _ := conn.SubscribeSync(topic)
+	nsub, err := conn.SubscribeSync(topic)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err = pt.Send(ctx, &pubsub.Message{Body: body}); err != nil {
 		t.Fatal(err)
 	}
 	m, err := nsub.NextMsgWithContext(ctx)
 	if err != nil {
-		t.Fatal(err.Error())
+		t.Fatal(err)
 	}
 	if !bytes.Equal(m.Data, body) {
 		t.Fatalf("Data did not match. %q vs %q\n", m.Data, body)
@@ -305,6 +247,7 @@ func TestInteropWithDirectNATS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ps.Shutdown(ctx)
+	body = []byte("reply")
 	_, err = conn.Publish(topic, body)
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +258,7 @@ func TestInteropWithDirectNATS(t *testing.T) {
 	}
 	defer msg.Ack()
 	if !bytes.Equal(msg.Body, body) {
-		t.Fatalf("Data did not match. %q vs %q\n", m.Data, body)
+		t.Fatalf("Data did not match. %q vs %q\n", msg.Body, body)
 	}
 }
 
@@ -429,20 +372,7 @@ func TestErrorCode(t *testing.T) {
 func BenchmarkNatsPubSub(b *testing.B) {
 	ctx := context.Background()
 
-	opts := gnatsd.DefaultTestOptions
-	opts.Port = benchPort
-	s := gnatsd.RunServer(&opts)
-	defer s.Shutdown()
-
-	nc, err := nats.Connect(fmt.Sprintf("nats://127.0.0.1:%d", benchPort))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer nc.Close()
-
-	js, err := nc.JetStream()
-
-	h := &harness{s: s, js: js}
+	h := startHarness(b, SubscriptionModePull)
 	dt, cleanup, err := h.CreateTopic(ctx, b.Name())
 	if err != nil {
 		b.Fatal(err)
@@ -462,11 +392,26 @@ func BenchmarkNatsPubSub(b *testing.B) {
 	drivertest.RunBenchmarks(b, topic, sub)
 }
 
-func fakeConnectionStringInEnv() func() {
-	oldEnvVal := os.Getenv("NATS_SERVER_URL")
-	os.Setenv("NATS_SERVER_URL", fmt.Sprintf("nats://localhost:%d", testPort))
-	return func() {
-		os.Setenv("NATS_SERVER_URL", oldEnvVal)
+func testURLMux(t *testing.T, h *harness) *pubsub.URLMux {
+	t.Helper()
+	t.Setenv("NATS_SERVER_URL", h.s.ClientURL())
+	// Each embedded server needs its own lazy connection.
+	o := new(defaultURLOpener)
+	t.Cleanup(func() {
+		if o.conn != nil {
+			o.conn.Close()
+		}
+	})
+	mux := new(pubsub.URLMux)
+	mux.RegisterTopic(Scheme, o)
+	mux.RegisterSubscription(Scheme, o)
+	return mux
+}
+
+func TestDefaultRegistration(t *testing.T) {
+	mux := pubsub.DefaultURLMux()
+	if !mux.ValidTopicScheme(Scheme) || !mux.ValidSubscriptionScheme(Scheme) {
+		t.Fatal("missing natsjs registration")
 	}
 }
 
@@ -478,8 +423,7 @@ func TestOpenTopicFromURL(t *testing.T) {
 	}
 	defer dh.Close()
 
-	cleanup := fakeConnectionStringInEnv()
-	defer cleanup()
+	mux := testURLMux(t, dh.(*harness))
 
 	tests := []struct {
 		URL     string
@@ -492,7 +436,7 @@ func TestOpenTopicFromURL(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		topic, err := pubsub.OpenTopic(ctx, test.URL)
+		topic, err := mux.OpenTopic(ctx, test.URL)
 		if (err != nil) != test.WantErr {
 			t.Errorf("%s: got error %v, want error %v", test.URL, err, test.WantErr)
 		}
@@ -510,8 +454,7 @@ func TestOpenSubscriptionFromURL(t *testing.T) {
 	}
 	defer dh.Close()
 
-	cleanup := fakeConnectionStringInEnv()
-	defer cleanup()
+	mux := testURLMux(t, dh.(*harness))
 
 	tests := []struct {
 		URL     string
@@ -529,7 +472,7 @@ func TestOpenSubscriptionFromURL(t *testing.T) {
 		t.Fatalf("creating stream failed: %v", err)
 	}
 	for _, test := range tests {
-		sub, err := pubsub.OpenSubscription(ctx, test.URL)
+		sub, err := mux.OpenSubscription(ctx, test.URL)
 		if (err != nil) != test.WantErr {
 			t.Errorf("%s: got error %v, want error %v", test.URL, err, test.WantErr)
 		}
@@ -551,4 +494,25 @@ func createStreamIfNotExists(js nats.JetStreamContext, testName string) error {
 		}
 	}
 	return nil
+}
+
+func TestDefaultOpenerErrors(t *testing.T) {
+	t.Setenv("NATS_SERVER_URL", "")
+	if _, err := new(defaultURLOpener).defaultOpener(); err == nil {
+		t.Fatal("missing server URL accepted")
+	}
+	opts := gnatsd.DefaultTestOptions
+	opts.Host = "127.0.0.1"
+	opts.Port = -1
+	opts.JetStream = false
+	s := gnatsd.RunServer(&opts)
+	defer s.Shutdown()
+	t.Setenv("NATS_SERVER_URL", s.ClientURL())
+	o := new(defaultURLOpener)
+	if opener, err := o.defaultOpener(); err == nil || opener != nil {
+		t.Fatalf("server without JetStream returned %v, %v", opener, err)
+	}
+	if o.conn == nil || !o.conn.IsClosed() {
+		t.Fatal("failed account check left connection open")
+	}
 }

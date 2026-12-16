@@ -11,34 +11,42 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified for the standalone natsjspubsub JetStream driver.
 
-// Package natsjspubsub provides a pubsub implementation for NATS JetStream. Use OpenTopic to
-// construct a *pubsub.Topic, OpenPullSubscription to construct a Pull based *pubsub.Subscription,
-// or OpenPushSubscription to construct a Push based *pubsub.Subscription.
+// Package natsjspubsub implements Go Cloud Pub/Sub using NATS JetStream.
 //
-// URLs
+// Create a stream covering the subject before sending or receiving messages.
+// Use [OpenTopic], [OpenPullSubscription] or [OpenPushSubscription] with a
+// JetStream context from an existing NATS connection. Shut down the topic
+// and subscription before closing the connection.
 //
-// For pubsub.OpenTopic and pubsub.OpenSubscription, natsjspubsub registers
-// for the scheme "natsjs".
-// The default URL opener will connect to a default server based on the
-// environment variable "NATS_SERVER_URL".
-// To customize the URL opener, or for more details on the URL format,
-// see URLOpener.
-// See https://gocloud.dev/concepts/urls/ for background information.
+// # URLs
 //
-// Message Delivery Semantics
+// A blank import registers the natsjs scheme with [pubsub.DefaultURLMux].
+// Set NATS_SERVER_URL before opening the first URL. The default opener
+// initializes a shared connection once and caches any initialization error.
+// Use [URLOpener] to supply your own connection and subscription defaults.
 //
-// NATS JetStream supports at-least-semantics; applications need not call Message.Ack,
-// and Message.Nack once handled / unacknowledged.
-// See https://godoc.org/gocloud.dev/pubsub#hdr-At_most_once_and_At_least_once_Delivery
-// for more background.
+// # Delivery
 //
-// As
+// New consumers receive new messages by default. To replay retained messages,
+// use [StartPositionFirst]. Reopening a durable with default options resumes
+// its saved position. Plan for at-least-once delivery and make handlers
+// idempotent.
 //
-// natsjspubsub exposes the following types for As:
-//  - Topic: nats.JetStream
-//  - Subscription: *nats.Subscription
-//  - Message.BeforeSend: *nats.Msg
-//  - Message.AfterSend: *nats.PubAck.
-//  - Message: *nats.Msg
+// Call [pubsub.Message.Ack] after processing or [pubsub.Message.Nack] to
+// request redelivery. Both enqueue work in the background. Check errors from
+// [pubsub.Subscription.Receive] and [pubsub.Subscription.Shutdown]. A lost
+// acknowledgment reply can leave the outcome uncertain.
+//
+// # Native types
+//
+// Pass a pointer to a variable of the following type to the corresponding
+// As method or callback:
+//
+//   - Topic.As: nats.JetStream
+//   - Subscription.As: *nats.Subscription
+//   - Message.As and Message.BeforeSend: *nats.Msg
+//   - Message.AfterSend: *nats.PubAck
 package natsjspubsub

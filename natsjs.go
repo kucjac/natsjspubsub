@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package natsjspubsub
 
 import (
@@ -22,23 +24,27 @@ import (
 
 const (
 	noMessagesPollDuration = 250 * time.Millisecond
+	// Passing a context to nats.go replaces its default five-second request
+	// timeout. Go Cloud's background acknowledgment context has no deadline.
+	ackConfirmationTimeout = 5 * time.Second
 )
 
 func init() {
-	o := new(defaultUrlOpener)
+	o := new(defaultURLOpener)
 	pubsub.DefaultURLMux().RegisterTopic(Scheme, o)
 	pubsub.DefaultURLMux().RegisterSubscription(Scheme, o)
 }
 
-// defaultDialer dials a default NATS server based on the environment
-// variable "NATS_SERVER_URL".
-type defaultDialer struct {
-	init sync.Once
-	conn *nats.Conn
-	err  error
+// The default mux shares one lazily initialized connection across topics
+// and subscriptions. Callers that need a separate lifecycle use URLOpener.
+type defaultURLOpener struct {
+	init   sync.Once
+	conn   *nats.Conn
+	opener *URLOpener
+	err    error
 }
 
-func (o *defaultDialer) defaultConn() error {
+func (o *defaultURLOpener) defaultOpener() (*URLOpener, error) {
 	o.init.Do(func() {
 		serverURL := os.Getenv("NATS_SERVER_URL")
 		if serverURL == "" {
@@ -47,32 +53,17 @@ func (o *defaultDialer) defaultConn() error {
 		}
 		o.conn, o.err = nats.Connect(serverURL)
 		if o.err != nil {
-			o.err = fmt.Errorf("failed to dial NATS_SERVER_URL %q: %v", serverURL, o.err)
-			return
-		}
-	})
-	return o.err
-}
-
-type defaultUrlOpener struct {
-	init sync.Once
-	defaultDialer
-	opener *URLOpener
-	err    error
-}
-
-func (o *defaultUrlOpener) defaultOpener() (*URLOpener, error) {
-	o.init.Do(func() {
-		if err := o.defaultConn(); err != nil {
-			o.err = err
+			o.err = fmt.Errorf("failed to dial NATS_SERVER_URL: %w", o.err)
 			return
 		}
 		js, err := o.conn.JetStream()
 		if err != nil {
-			o.err = fmt.Errorf("failed to establish JetStream connection: %v", err)
+			o.err = fmt.Errorf("failed to establish JetStream connection: %w", err)
+			o.conn.Close()
+			return
 		}
 
-		// Ensure that the jetstream is enabled for the account or server.
+		// Fail at open time if the account cannot use JetStream.
 		_, err = js.AccountInfo()
 		if err != nil {
 			switch {
@@ -80,7 +71,11 @@ func (o *defaultUrlOpener) defaultOpener() (*URLOpener, error) {
 				o.err = errors.New("natsjspubsub: jet stream not enabled on server")
 			case errors.Is(err, nats.ErrJetStreamNotEnabledForAccount):
 				o.err = errors.New("natsjspubsub: jet stream not enabled for account")
+			default:
+				o.err = fmt.Errorf("natsjspubsub: checking JetStream account: %w", err)
 			}
+			o.conn.Close()
+			return
 		}
 		o.opener = &URLOpener{JetStream: js}
 	})
@@ -88,80 +83,90 @@ func (o *defaultUrlOpener) defaultOpener() (*URLOpener, error) {
 }
 
 // OpenTopicURL implements pubsub.TopicURLOpener.OpenTopicURL for the natsjs scheme.
-func (o *defaultUrlOpener) OpenTopicURL(ctx context.Context, u *url.URL) (*pubsub.Topic, error) {
+func (o *defaultURLOpener) OpenTopicURL(ctx context.Context, u *url.URL) (*pubsub.Topic, error) {
 	opener, err := o.defaultOpener()
 	if err != nil {
-		return nil, fmt.Errorf("open topic %v: failed to open default connection: %v", u, err)
+		return nil, fmt.Errorf("open topic %v: failed to open default connection: %w", u, err)
 	}
 	return opener.OpenTopicURL(ctx, u)
 }
 
 // OpenSubscriptionURL implements pubsub.SubscriptionURLOpener.OpenSubscriptionURL for the natsjs scheme.
-func (o *defaultUrlOpener) OpenSubscriptionURL(ctx context.Context, u *url.URL) (*pubsub.Subscription, error) {
+func (o *defaultURLOpener) OpenSubscriptionURL(ctx context.Context, u *url.URL) (*pubsub.Subscription, error) {
 	opener, err := o.defaultOpener()
 	if err != nil {
-		return nil, fmt.Errorf("open subscription %v: failed to open default connection: %v", u, err)
+		return nil, fmt.Errorf("open subscription %v: failed to open default connection: %w", u, err)
 	}
 	return opener.OpenSubscriptionURL(ctx, u)
 }
 
-// Scheme is the URL scheme natsjspubsub registers its URLOpeners under on pubsub.DefaultMux.
+// Scheme is the URL scheme registered with [pubsub.DefaultURLMux].
 const Scheme = "natsjs"
 
-// URLOpener opens NATS URLs like "natsjs://mysubject".
+// URLOpener opens topics and subscriptions on a caller-owned JetStream
+// connection. The URL host and path form the subject, as in
+// "natsjs://orders.created". Topic URLs accept no query parameters.
 //
-// The URL host+path is used as the subject.
+// Subscription parameters override the corresponding defaults. Use mode=pull
+// (the default) or mode=push. Both modes accept durablename, ackwait (a Go
+// duration), startat, bindstream and bind. To bind an existing consumer,
+// repeat bind in stream-then-consumer order, as in "?bind=ORDERS&bind=audit".
 //
-// No query parameters are supported.
+// startat accepts newonly, first, lastreceived, sequence (with a positive
+// startsequence) or time (with an RFC 3339 starttime). Pull subscriptions
+// accept maxrequestbatch and maxrequestbytes. Push subscriptions accept
+// deliverysubject, deliverygroup, idleheartbeat, ratelimit and headersonly.
 type URLOpener struct {
-	// JetStream is the nats jetstream context used for jetstream communication with the server.
+	// JetStream is the connection context used for all opens.
 	JetStream nats.JetStreamContext
-	// TopicOptions specifies the options to pass to OpenTopic.
+	// TopicOptions supplies defaults for [OpenTopic].
 	TopicOptions TopicOptions
-	// SubscriptionOptions specifies the options to pass to OpenPullSubscription.
+	// SubscriptionOptions supplies defaults for both subscription modes.
 	SubscriptionOptions SubscriptionOptions
 }
 
-// OpenTopicURL opens a pubsub.Topic based on u.
+// OpenTopicURL opens a topic for the subject in u.
 func (o *URLOpener) OpenTopicURL(ctx context.Context, u *url.URL) (*pubsub.Topic, error) {
-	for param := range u.Query() {
-		return nil, fmt.Errorf("open topic %v: invalid query parameter %s", u, param)
+	if u.RawQuery != "" {
+		return nil, errors.New("natsjspubsub: topic URLs do not support query parameters")
 	}
 	subject := path.Join(u.Host, u.Path)
 
 	return OpenTopic(o.JetStream, subject, &o.TopicOptions)
 }
 
-// OpenSubscriptionURL opens a pubsub.Subscription based on u.
+// OpenSubscriptionURL opens a subscription without modifying the opener defaults.
 func (o *URLOpener) OpenSubscriptionURL(ctx context.Context, u *url.URL) (*pubsub.Subscription, error) {
 	opts := o.SubscriptionOptions
-	for param, values := range u.Query() {
-		switch strings.ToLower(param) {
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("open subscription: invalid query: %w", err)
+	}
+	seen := make(map[string]bool, len(query))
+	for param, values := range query {
+		key := strings.ToLower(param)
+		if seen[key] {
+			return nil, fmt.Errorf("open subscription: duplicate parameter %s", param)
+		}
+		seen[key] = true
+		// Only bind takes two values. ParseQuery always supplies at least one.
+		if key != "bind" && len(values) != 1 {
+			return nil, fmt.Errorf("open subscription %v: invalid %s", u, param)
+		}
+		switch key {
 		case "ackwait":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid ackwait", u)
-			}
 			d, err := time.ParseDuration(values[0])
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid ackwait %q: %v", u, values[0], err)
 			}
 			opts.AckWait = d
 		case "durablename":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid durable", u)
-			}
 			opts.DurableName = values[0]
 		case "mode":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid mode", u)
-			}
 			if err := opts.Mode.FromString(values[0]); err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid mode %q: %v", u, values[0], err)
 			}
 		case "startat":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid startat", u)
-			}
 			switch strings.ToLower(values[0]) {
 			case "newonly":
 				opts.StartAt = StartPositionNewOnly
@@ -177,89 +182,55 @@ func (o *URLOpener) OpenSubscriptionURL(ctx context.Context, u *url.URL) (*pubsu
 				return nil, fmt.Errorf("open subscription %v: invalid startat %q", u, values[0])
 			}
 		case "startsequence":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid startsequence", u)
-			}
 			seq, err := strconv.ParseUint(values[0], 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid startsequence %q: %v", u, values[0], err)
 			}
 			opts.StartSequence = seq
 		case "starttime":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid starttime", u)
-			}
 			ts, err := time.Parse(time.RFC3339, values[0])
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid starttime %q: %v", u, values[0], err)
 			}
 			opts.StartTime = ts
 		case "deliverysubject":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid deliverysubject", u)
-			}
 			opts.PushOptions.DeliverySubject = values[0]
 		case "deliverygroup":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid deliverygroup", u)
-			}
 			opts.PushOptions.DeliveryGroup = values[0]
 		case "idleheartbeat":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid idleheartbeat", u)
-			}
 			d, err := time.ParseDuration(values[0])
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid idleheartbeat %q: %v", u, values[0], err)
 			}
 			opts.PushOptions.IdleHeartbeat = d
 		case "ratelimit":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid ratelimit", u)
-			}
 			rate, err := strconv.ParseUint(values[0], 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid ratelimit %q: %v", u, values[0], err)
 			}
 			opts.PushOptions.RateLimit = rate
 		case "headersonly":
-			if len(values) > 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid headersonly", u)
-			}
-			if len(values) == 0 {
-				opts.PushOptions.HeadersOnly = true
-				break
-			}
 			b, err := strconv.ParseBool(values[0])
 			if err != nil {
 				return nil, fmt.Errorf("open subscription %v: invalid headersonly %q: %v", u, values[0], err)
 			}
 			opts.PushOptions.HeadersOnly = b
-		case "maxrequestbatch":
-			if len(values) != 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid maxrequestbatch", u)
-			}
-			batch, err := strconv.ParseInt(values[0], 10, 64)
+		case "maxrequestbatch", "maxrequestbytes":
+			limit, err := strconv.Atoi(values[0])
 			if err != nil {
-				return nil, fmt.Errorf("open subscription %v: invalid maxrequestbatch %q: %v", u, values[0], err)
+				return nil, fmt.Errorf("open subscription %v: invalid %s: %w", u, param, err)
 			}
-			opts.PullOptions.MaxRequestBatch = int(batch)
+			if key == "maxrequestbatch" {
+				opts.PullOptions.MaxRequestBatch = limit
+			} else {
+				opts.PullOptions.MaxRequestBytes = limit
+			}
 		case "bindstream":
-			if len(values) > 1 {
-				return nil, fmt.Errorf("open subscription %v: invalid bind_stream", u)
-			}
-			var stream string
-			if len(values) == 1 {
-				stream = values[0]
-			}
-			opts.BindStream = &BindStreamOption{Stream: stream}
+			opts.BindStream = &BindStreamOption{Stream: values[0]}
 		case "bind":
-			// The bind query parameter is used to bind the subscription to a stream or consumer.
-			// The stream is always the first value and the consumer is the second value.
 			if len(values) != 2 {
 				return nil, fmt.Errorf("open subscription %v: invalid bind", u)
 			}
-			// The bind query parameter is used to bind the subscription to a stream or consumer.
 			opts.Bind = &BindOption{
 				Stream:   values[0],
 				Consumer: values[1],
@@ -286,8 +257,9 @@ type topic struct {
 	subj     string
 }
 
-// OpenTopic returns a *pubsub.Topic for use with NATS.
-// The subject is the NATS JetStream Subject.
+// OpenTopic publishes to subject using js. It does not create a stream.
+// JetStream checks for a matching stream when the topic sends a message.
+// The options argument is reserved and may be nil.
 func OpenTopic(js nats.JetStream, subject string, _ *TopicOptions) (*pubsub.Topic, error) {
 	dt, err := openTopic(js, subject)
 	if err != nil {
@@ -367,21 +339,23 @@ func (t *topic) As(i any) bool {
 	return true
 }
 
-// ErrorAs implements driver.Topic.ErrorAs
-func (*topic) ErrorAs(error, interface{}) bool {
+// ErrorAs implements driver.Topic.ErrorAs.
+func (*topic) ErrorAs(error, any) bool {
 	return false
 }
 
-// ErrorCode implements driver.Topic.ErrorCode
+// ErrorCode implements driver.Topic.ErrorCode.
 func (*topic) ErrorCode(err error) gcerrors.ErrorCode {
 	switch err {
 	case nil:
 		return gcerrors.OK
 	case context.Canceled:
 		return gcerrors.Canceled
+	case context.DeadlineExceeded, nats.ErrTimeout:
+		return gcerrors.DeadlineExceeded
 	case nats.ErrInvalidMsg:
 		return gcerrors.InvalidArgument
-	case errNotInitialized:
+	case errNotInitialized, nats.ErrNoStreamResponse:
 		return gcerrors.NotFound
 	case nats.ErrBadSubject:
 		return gcerrors.FailedPrecondition
@@ -415,6 +389,14 @@ type subscription struct {
 	mode         SubscriptionMode
 	sub          *nats.Subscription
 	maxBatchPull int
+	maxBytesPull int
+	durable      bool
+	lookup       atomic.Pointer[consumerLookup]
+}
+
+type consumerLookup struct {
+	done chan struct{}
+	err  error
 }
 
 var sendJSBatcherOpts = &batcher.Options{
@@ -432,49 +414,36 @@ var ackJSBatcherOpts = &batcher.Options{
 	MaxBatchSize: 1,
 }
 
-// OpenPullSubscription returns a based *pubsub.Subscription representing pull based NATS JetStream subscription.
+// OpenPullSubscription opens a pull consumer for subject. The durableName
+// argument overrides opts.DurableName. Pass an empty name for an ephemeral
+// consumer or use [SubscriptionOptions.Bind] to attach to an existing one.
+// A nil opts selects the defaults. Shutdown leaves durable consumers intact.
 func OpenPullSubscription(nc nats.JetStream, subject, durableName string, opts *SubscriptionOptions) (*pubsub.Subscription, error) {
-	if opts == nil {
-		opts = &SubscriptionOptions{}
+	var cfg SubscriptionOptions
+	if opts != nil {
+		cfg = *opts
 	}
-	opts.DurableName = durableName
-	ds, err := openSubscription(nc, subject, opts)
+	cfg.Mode = SubscriptionModePull
+	cfg.DurableName = durableName
+	ds, err := openSubscription(nc, subject, &cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	bo := recvBatcherOpts
-	if opts.Mode == SubscriptionModePull {
-		if opts.PullOptions.MaxRequestBatch == 0 {
-			if bo == recvBatcherOpts {
-				bo = &batcher.Options{}
-				*bo = *recvBatcherOpts
-			}
-
-			bo.MaxBatchSize = opts.PullOptions.MaxRequestBatch
-		}
-		if opts.PullOptions.MaxRequestBytes == 0 {
-			if bo == recvBatcherOpts {
-				bo = &batcher.Options{}
-				*bo = *recvBatcherOpts
-			}
-			bo.MaxBatchByteSize = opts.PullOptions.MaxRequestBytes
-		}
-	}
-	return pubsub.NewSubscription(ds, bo, ackJSBatcherOpts), nil
+	bo := *recvBatcherOpts
+	bo.MaxBatchSize = max(1, cfg.PullOptions.MaxRequestBatch)
+	return pubsub.NewSubscription(ds, &bo, ackJSBatcherOpts), nil
 }
 
-// OpenPushSubscription creates a new jetstream push subscription that returns a driver.Subscription.
+// OpenPushSubscription opens a push consumer for subject. A nil opts
+// creates an ephemeral consumer. Set [PushSubscriptionOptions.DeliveryGroup]
+// to distribute messages among workers. Shutdown preserves durable consumers.
 func OpenPushSubscription(nc nats.JetStream, subject string, opts *SubscriptionOptions) (*pubsub.Subscription, error) {
-	if opts == nil {
-		opts = &SubscriptionOptions{}
+	var cfg SubscriptionOptions
+	if opts != nil {
+		cfg = *opts
 	}
-	opts.Mode = SubscriptionModePush
-	if err := opts.Validate(); err != nil {
-		return nil, err
-	}
-
-	ds, err := openSubscription(nc, subject, opts)
+	cfg.Mode = SubscriptionModePush
+	ds, err := openSubscription(nc, subject, &cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -486,24 +455,17 @@ func openSubscription(nc nats.JetStream, subject string, opts *SubscriptionOptio
 		return nil, err
 	}
 
+	if nc == nil {
+		return nil, errors.New("natsjspubsub: nats.JetStream is required")
+	}
 	s := &subscription{
 		mode:         opts.Mode,
-		maxBatchPull: 1,
-	}
-	if opts.PullOptions.MaxRequestBatch > 0 {
-		s.maxBatchPull = opts.PullOptions.MaxRequestBatch
+		maxBatchPull: max(1, opts.PullOptions.MaxRequestBatch),
+		maxBytesPull: opts.PullOptions.MaxRequestBytes,
+		durable:      opts.DurableName != "" || opts.PushOptions.DeliveryGroup != "",
 	}
 	var err error
-	switch opts.Mode {
-	case SubscriptionModePull:
-		s.sub, err = nc.PullSubscribe(subject, opts.DurableName, extractSubscriptionOptions(opts)...)
-	case SubscriptionModePush:
-		if opts.PushOptions.DeliveryGroup == "" {
-			s.sub, err = nc.SubscribeSync(subject, extractSubscriptionOptions(opts)...)
-		} else {
-			s.sub, err = nc.QueueSubscribeSync(subject, opts.PushOptions.DeliveryGroup, extractSubscriptionOptions(opts)...)
-		}
-	}
+	s.sub, err = subscribe(nc, subject, opts)
 	if err != nil {
 		if errors.Is(err, nats.ErrNoResponders) {
 			return nil, fmt.Errorf("natsjspubsub: jet stream not enabled on server or account: %w", err)
@@ -513,7 +475,53 @@ func openSubscription(nc nats.JetStream, subject string, opts *SubscriptionOptio
 	return s, nil
 }
 
-// ReceiveBatch implements driver.ReceiveBatch.
+// A start position applies when creating a consumer. Bind existing durables
+// first so that their original delivery policy (including legacy DeliverAll)
+// and cursor survive a restart.
+func subscribe(js nats.JetStream, subject string, opts *SubscriptionOptions) (*nats.Subscription, error) {
+	open := func(cfg *SubscriptionOptions) (*nats.Subscription, error) {
+		options := extractSubscriptionOptions(cfg)
+		if cfg.Mode == SubscriptionModePull {
+			return js.PullSubscribe(subject, cfg.DurableName, options...)
+		}
+		if group := cfg.PushOptions.DeliveryGroup; group != "" {
+			return js.QueueSubscribeSync(subject, group, options...)
+		}
+		return js.SubscribeSync(subject, options...)
+	}
+	name := opts.DurableName
+	if name == "" {
+		name = opts.PushOptions.DeliveryGroup
+	}
+	if name == "" || opts.Bind != nil || opts.StartAt != StartPositionNewOnly {
+		return open(opts)
+	}
+	var stream string
+	if opts.BindStream != nil {
+		stream = opts.BindStream.Stream
+	}
+	if stream == "" {
+		manager, ok := js.(nats.JetStreamManager)
+		if !ok {
+			return open(opts)
+		}
+		var err error
+		stream, err = manager.StreamNameBySubject(subject)
+		if err != nil {
+			return nil, err
+		}
+	}
+	bound := *opts
+	bound.BindStream = nil
+	bound.Bind = &BindOption{Stream: stream, Consumer: name}
+	sub, err := open(&bound)
+	if !errors.Is(err, nats.ErrConsumerNotFound) {
+		return sub, err
+	}
+	return open(opts)
+}
+
+// ReceiveBatch implements driver.Subscription.ReceiveBatch.
 func (s *subscription) ReceiveBatch(ctx context.Context, maxMessages int) ([]*driver.Message, error) {
 	if s == nil || s.sub == nil {
 		return nil, nats.ErrBadSubscription
@@ -531,41 +539,29 @@ func (s *subscription) ReceiveBatch(ctx context.Context, maxMessages int) ([]*dr
 
 // SendAcks implements driver.Subscription.SendAcks.
 func (s *subscription) SendAcks(ctx context.Context, ackIDs []driver.AckID) error {
-	for _, ai := range ackIDs {
-		msg, ok := ai.(*nats.Msg)
-		if !ok {
-			return fmt.Errorf("send acks - unexpected message ackId type: %T", ai)
-		}
-		if err := msg.Ack(nats.Context(ctx)); err != nil {
-			if errors.Is(err, nats.ErrMsgAlreadyAckd) {
-				continue
-			}
-			return err
-		}
-	}
-	return nil
+	return sendAcknowledgments(ctx, ackIDs, (*nats.Msg).AckSync)
 }
 
-// CanNack implements driver.CanNack.
-func (s *subscription) CanNack() bool {
-	if s == nil {
-		return false
-	}
-	return true
-}
+// CanNack implements driver.Subscription.CanNack.
+func (s *subscription) CanNack() bool { return s != nil }
 
-// SendNacks implements driver.Subscription.SendNacks. It should never be called
-// because we return false for CanNack.
+// SendNacks implements driver.Subscription.SendNacks.
 func (s *subscription) SendNacks(ctx context.Context, nackIDs []driver.AckID) error {
-	for _, ai := range nackIDs {
-		msg, ok := ai.(*nats.Msg)
-		if !ok {
-			return fmt.Errorf("send acks - unexpected message ackId type: %T", ai)
+	return sendAcknowledgments(ctx, nackIDs, (*nats.Msg).Nak)
+}
+
+func sendAcknowledgments(ctx context.Context, ids []driver.AckID, send func(*nats.Msg, ...nats.AckOpt) error) error {
+	for _, id := range ids {
+		msg, ok := id.(*nats.Msg)
+		if !ok || msg == nil {
+			return fmt.Errorf("invalid acknowledgment ID: %T", id)
 		}
-		if err := msg.Nak(nats.Context(ctx)); err != nil {
-			if errors.Is(err, nats.ErrMsgAlreadyAckd) {
-				continue
-			}
+		// A disconnect can lose either the request or the confirmation. Bound
+		// each request and surface uncertainty instead of assuming it succeeded.
+		request, cancel := context.WithTimeout(ctx, ackConfirmationTimeout)
+		err := send(msg, nats.Context(request))
+		cancel()
+		if err != nil && !errors.Is(err, nats.ErrMsgAlreadyAckd) {
 			return err
 		}
 	}
@@ -573,10 +569,16 @@ func (s *subscription) SendNacks(ctx context.Context, nackIDs []driver.AckID) er
 }
 
 // IsRetryable implements driver.Subscription.IsRetryable.
-func (s *subscription) IsRetryable(error) bool { return false }
+func (*subscription) IsRetryable(err error) bool {
+	// Go Cloud permanently stops receiving after a non-retryable fetch error.
+	// The legacy JetStream API returns an untyped error for the 409
+	// "Server Shutdown" status sent to outstanding pulls during failover.
+	return errors.Is(err, errPullUnavailable) || errors.Is(err, nats.ErrFetchDisconnected) || errors.Is(err, nats.ErrConsumerLeadershipChanged) ||
+		(err != nil && err.Error() == "nats: Server Shutdown")
+}
 
 // As implements driver.Subscription.As.
-func (s *subscription) As(i interface{}) bool {
+func (s *subscription) As(i any) bool {
 	c, ok := i.(**nats.Subscription)
 	if !ok {
 		return false
@@ -585,17 +587,22 @@ func (s *subscription) As(i interface{}) bool {
 	return true
 }
 
-// ErrorAs implements driver.Subscription.ErrorAs
-func (*subscription) ErrorAs(error, interface{}) bool { return false }
+// ErrorAs implements driver.Subscription.ErrorAs.
+func (*subscription) ErrorAs(error, any) bool { return false }
 
-// ErrorCode implements driver.Subscription.ErrorCode
+// ErrorCode implements driver.Subscription.ErrorCode.
 func (*subscription) ErrorCode(err error) gcerrors.ErrorCode {
+	if errors.Is(err, nats.ErrStreamNotFound) || errors.Is(err, nats.ErrBadSubscription) || errors.Is(err, nats.ErrConsumerNotFound) || errors.Is(err, nats.ErrConsumerDeleted) {
+		return gcerrors.NotFound
+	}
 	switch err {
 	case nil:
 		return gcerrors.OK
 	case context.Canceled:
 		return gcerrors.Canceled
-	case errNotInitialized, nats.ErrBadSubscription:
+	case context.DeadlineExceeded, nats.ErrTimeout:
+		return gcerrors.DeadlineExceeded
+	case errNotInitialized:
 		return gcerrors.NotFound
 	case nats.ErrBadSubject, nats.ErrTypeSubscription, nats.ErrHeadersNotSupported, nats.ErrBadHeaderMsg:
 		return gcerrors.FailedPrecondition
@@ -603,8 +610,6 @@ func (*subscription) ErrorCode(err error) gcerrors.ErrorCode {
 		return gcerrors.PermissionDenied
 	case nats.ErrMaxMessages, nats.ErrSlowConsumer:
 		return gcerrors.ResourceExhausted
-	case nats.ErrTimeout:
-		return gcerrors.DeadlineExceeded
 	}
 	if errors.Is(err, nats.ErrNoResponders) {
 		return gcerrors.FailedPrecondition
@@ -613,80 +618,104 @@ func (*subscription) ErrorCode(err error) gcerrors.ErrorCode {
 	return gcerrors.Unknown
 }
 
-// Close implements driver.Subscription.
+// Close detaches the subscription without closing the shared connection.
 func (s *subscription) Close() error {
-	if s == nil {
+	if s == nil || s.sub == nil || !s.sub.IsValid() {
 		return nil
 	}
-	return nil
+	if s.durable {
+		// Unsubscribe deletes durables created by nats.go. With a zero limit,
+		// AutoUnsubscribe detaches immediately without deleting the consumer.
+		return s.sub.AutoUnsubscribe(0)
+	}
+	return s.sub.Unsubscribe()
 }
 
-// Convert NATS msgs to *driver.Message.
-func (s *subscription) decode(msg *nats.Msg) (*driver.Message, error) {
-	if msg == nil {
-		return nil, nats.ErrInvalidMsg
+func (s *subscription) receiveBatchPull(ctx context.Context, maxMessages int) ([]*driver.Message, error) {
+	poll, cancel := context.WithTimeout(ctx, noMessagesPollDuration)
+	defer cancel()
+	opts := []nats.PullOpt{nats.Context(poll)}
+	if s.maxBytesPull > 0 {
+		opts = append(opts, nats.PullMaxBytes(s.maxBytesPull))
+	}
+	batch, err := s.sub.FetchBatch(min(maxMessages, s.maxBatchPull), opts...)
+	if err != nil {
+		return nil, s.pullError(ctx, err)
+	}
+	// Done may be ready while Messages still holds buffered deliveries.
+	var ms []*driver.Message
+	for msg := range batch.Messages() {
+		dm, err := decodeMessage(msg)
+		if err != nil {
+			return nil, err
+		}
+		ms = append(ms, dm)
+	}
+	if len(ms) == 0 {
+		return nil, s.pullError(ctx, batch.Error())
+	}
+	return ms, nil
+}
+
+var errPullUnavailable = fmt.Errorf("natsjspubsub: pull temporarily unavailable: %w", nats.ErrNoResponders)
+
+// A fetch can have no responder during a quorum outage or after deletion.
+// Retry only the fetch, never an ambiguous acknowledgment. A confirmed
+// missing consumer or stream requires the caller to reopen the subscription.
+func (s *subscription) pullError(ctx context.Context, err error) error {
+	if !errors.Is(err, nats.ErrNoResponders) {
+		return pollError(ctx, err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Subscription.ConsumerInfo uses the connection's request timeout and
+	// has no context parameter. Share one outstanding lookup across polls
+	// so neither cancellation nor the receive loop waits for that timeout.
+	check := s.lookup.Load()
+	if check == nil {
+		check = &consumerLookup{done: make(chan struct{})}
+		if !s.lookup.CompareAndSwap(nil, check) {
+			return errPullUnavailable
+		}
+		go func() {
+			_, check.err = s.sub.ConsumerInfo()
+			close(check.done)
+		}()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(noMessagesPollDuration):
+		return errPullUnavailable
+	case <-check.done:
+		s.lookup.CompareAndSwap(check, nil)
+		if errors.Is(check.err, nats.ErrConsumerNotFound) || errors.Is(check.err, nats.ErrStreamNotFound) {
+			return check.err
+		}
+		return errPullUnavailable
+	}
+}
+
+// Only the driver's idle poll timeout is an empty receive.
+func pollError(ctx context.Context, err error) error {
+	if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (s *subscription) receiveBatchPush(ctx context.Context, _ int) ([]*driver.Message, error) {
+	poll, cancel := context.WithTimeout(ctx, noMessagesPollDuration)
+	defer cancel()
+	msg, err := s.sub.NextMsgWithContext(poll)
+	if err != nil {
+		return nil, pollError(ctx, err)
 	}
 	dm, err := decodeMessage(msg)
 	if err != nil {
 		return nil, err
 	}
-	dm.AckID = msg
-	dm.AsFunc = messageAsFunc(msg)
-	return dm, nil
-}
-
-func (s *subscription) receiveBatchPull(ctx context.Context, maxMessages int) ([]*driver.Message, error) {
-	var cf context.CancelFunc
-	ctx, cf = context.WithTimeout(ctx, noMessagesPollDuration)
-	defer cf()
-
-	if maxMessages > s.maxBatchPull {
-		maxMessages = s.maxBatchPull
-	}
-	batch, err := s.sub.FetchBatch(maxMessages, nats.Context(ctx))
-	if err != nil {
-		if errors.Is(err, nats.ErrTimeout) {
-			return nil, nil
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var ms []*driver.Message
-	for {
-		select {
-		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return ms, nil
-			}
-			return nil, ctx.Err()
-		case <-batch.Done():
-			return ms, nil
-		case msg, ok := <-batch.Messages():
-			if !ok {
-				return ms, nil
-			}
-			var dm *driver.Message
-			dm, err = s.decode(msg)
-			if err != nil {
-				return nil, err
-			}
-			ms = append(ms, dm)
-		}
-	}
-}
-
-func (s *subscription) receiveBatchPush(ctx context.Context, _ int) ([]*driver.Message, error) {
-	msg, err := s.sub.NextMsgWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	dm, err := s.decode(msg)
-	if err != nil {
-		return nil, err
-	}
-	time.Sleep(noMessagesPollDuration)
 	return []*driver.Message{dm}, nil
 }
 
@@ -706,14 +735,14 @@ func encodeMessage(sub string, m *driver.Message) *nats.Msg {
 	return nm
 }
 
-// Convert NATS JetStream msgs to *driver.Message.
+// Keep the native message as the acknowledgment handle and expose it via As.
 func decodeMessage(msg *nats.Msg) (*driver.Message, error) {
 	if msg == nil {
 		return nil, nats.ErrInvalidMsg
 	}
 
 	dm := driver.Message{
-		AckID:  -1,
+		AckID:  msg,
 		AsFunc: messageAsFunc(msg),
 		Body:   msg.Data,
 	}
@@ -730,20 +759,20 @@ func decodeMessage(msg *nats.Msg) (*driver.Message, error) {
 			if len(v) > 0 {
 				sv = v[0]
 			}
-			var kb string
-			kb, err = url.QueryUnescape(k)
-			if err != nil {
-				return nil, err
-			}
-			var vb string
-			vb, err = url.QueryUnescape(sv)
-			if err != nil {
-				return nil, err
-			}
-			dm.Metadata[kb] = vb
+			dm.Metadata[decodeHeader(k)] = decodeHeader(sv)
 		}
 	}
 	return &dm, nil
+}
+
+// Native NATS publishers may include literal percent signs in their headers.
+// A header outside the driver's escaping convention must not stop delivery.
+func decodeHeader(value string) string {
+	decoded, err := url.QueryUnescape(value)
+	if err != nil {
+		return value
+	}
+	return decoded
 }
 
 func extractSubscriptionOptions(o *SubscriptionOptions) (options []nats.SubOpt) {
@@ -753,6 +782,11 @@ func extractSubscriptionOptions(o *SubscriptionOptions) (options []nats.SubOpt) 
 		options = append(options, nats.AckWait(o.AckWait))
 	}
 	switch o.StartAt {
+	case StartPositionNewOnly:
+		// A bound consumer already has its own delivery policy and cursor.
+		if o.Bind == nil {
+			options = append(options, nats.DeliverNew())
+		}
 	case StartPositionSequenceStart:
 		options = append(options, nats.StartSequence(o.StartSequence))
 	case StartPositionFirst:
@@ -771,6 +805,9 @@ func extractSubscriptionOptions(o *SubscriptionOptions) (options []nats.SubOpt) 
 	}
 
 	if o.Mode == SubscriptionModePull {
+		if o.PullOptions.MaxRequestBytes > 0 {
+			options = append(options, nats.MaxRequestMaxBytes(o.PullOptions.MaxRequestBytes))
+		}
 		if o.PullOptions.MaxRequestBatch != 0 {
 			options = append(options, nats.MaxRequestBatch(o.PullOptions.MaxRequestBatch))
 		}
@@ -796,8 +833,8 @@ func extractSubscriptionOptions(o *SubscriptionOptions) (options []nats.SubOpt) 
 	return options
 }
 
-func messageAsFunc(msg *nats.Msg) func(interface{}) bool {
-	return func(i interface{}) bool {
+func messageAsFunc(msg *nats.Msg) func(any) bool {
+	return func(i any) bool {
 		p, ok := i.(**nats.Msg)
 		if !ok {
 			return false
