@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"gocloud.dev/gcerrors"
 	"gocloud.dev/pubsub"
 	"gocloud.dev/pubsub/driver"
@@ -36,10 +38,11 @@ import (
 )
 
 type harness struct {
-	s    *server.Server
-	nc   *nats.Conn
-	js   nats.JetStreamContext
-	mode SubscriptionMode
+	s      *server.Server
+	nc     *nats.Conn
+	stream jetstream.Stream
+	modern jetstream.JetStream
+	mode   SubscriptionMode
 }
 
 var streamTopicNameReplacer = strings.NewReplacer("/", "")
@@ -66,20 +69,21 @@ func startHarness(t testing.TB, mode SubscriptionMode) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	js, err := nc.JetStream()
+	modern, err := jetstream.New(nc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	name := streamTopicNameReplacer.Replace(t.Name())
-	if err := createStreamIfNotExists(js, name); err != nil {
+	stream, err := createTestStream(t.Context(), modern, name)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return &harness{s: s, nc: nc, js: js, mode: mode}
+	return &harness{s: s, nc: nc, stream: stream, modern: modern, mode: mode}
 }
 
 func (h *harness) CreateTopic(ctx context.Context, testName string) (driver.Topic, func(), error) {
 	cleanup := func() {}
-	dt, err := openTopic(h.js, streamTopicNameReplacer.Replace(testName))
+	dt, err := openTopic(h.modern, streamTopicNameReplacer.Replace(testName))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -87,12 +91,12 @@ func (h *harness) CreateTopic(ctx context.Context, testName string) (driver.Topi
 }
 
 func (h *harness) MakeNonexistentTopic(ctx context.Context) (driver.Topic, error) {
-	return openTopic(h.js, "missing")
+	return openTopic(h.modern, "missing")
 }
 
 func (h *harness) CreateSubscription(ctx context.Context, dt driver.Topic, testName string) (driver.Subscription, func(), error) {
 	streamName := streamTopicNameReplacer.Replace(testName)
-	ds, err := openSubscription(h.js, streamName, &SubscriptionOptions{
+	ds, err := openSubscription(h.modern, streamName, &SubscriptionOptions{
 		Mode: h.mode,
 	})
 	if err != nil {
@@ -105,17 +109,19 @@ func (h *harness) CreateSubscription(ctx context.Context, dt driver.Topic, testN
 func (h *harness) MakeNonexistentSubscription(ctx context.Context) (driver.Subscription, func(), error) {
 	// Opening a missing stream fails eagerly. Remove a real consumer before Receive.
 	const subject = "removed"
-	if err := createStreamIfNotExists(h.js, subject); err != nil {
+	if _, err := createTestStream(ctx, h.modern, subject); err != nil {
 		return nil, nil, err
 	}
-	ds, err := openSubscription(h.js, subject, &SubscriptionOptions{Mode: h.mode})
+	ds, err := openSubscription(h.modern, subject, &SubscriptionOptions{Mode: h.mode, DurableName: "reader"})
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := ds.(*subscription).sub.Unsubscribe(); err != nil {
+	// Keep the local handle live: closing it would only test a local guard.
+	if err := h.modern.DeleteConsumer(ctx, subject, "reader"); err != nil {
+		ds.Close()
 		return nil, nil, err
 	}
-	return ds, func() {}, nil
+	return ds, func() { _ = ds.Close() }, nil
 }
 
 func (h *harness) Close() {
@@ -134,11 +140,11 @@ func (natsAsTest) Name() string {
 }
 
 func (natsAsTest) TopicCheck(topic *pubsub.Topic) error {
-	var c2 nats.JetStream
+	var c2 jetstream.JetStream
 	if !topic.As(&c2) {
 		return fmt.Errorf("cast failed for %T", &c2)
 	}
-	var c3 *nats.JetStream
+	var c3 *jetstream.JetStream
 	if topic.As(&c3) {
 		return fmt.Errorf("cast succeeded for %T, want failure", &c3)
 	}
@@ -146,14 +152,16 @@ func (natsAsTest) TopicCheck(topic *pubsub.Topic) error {
 }
 
 func (natsAsTest) SubscriptionCheck(sub *pubsub.Subscription) error {
-	var c2 nats.Subscription
-	if sub.As(&c2) {
-		return fmt.Errorf("cast succeeded for %T, want failure", &c2)
+	var legacy *nats.Subscription
+	if sub.As(&legacy) {
+		return fmt.Errorf("cast succeeded for legacy %T, want failure", &legacy)
 	}
-	var c3 *nats.Subscription
-	if !sub.As(&c3) {
-		return fmt.Errorf("cast failed for %T", &c3)
+	var pull jetstream.Consumer
+	var push jetstream.PushConsumer
+	if !sub.As(&pull) && !sub.As(&push) {
+		return fmt.Errorf("subscription exposes neither pull nor push consumer")
 	}
+
 	return nil
 }
 
@@ -174,14 +182,15 @@ func (natsAsTest) SubscriptionErrorCheck(s *pubsub.Subscription, err error) erro
 }
 
 func (natsAsTest) MessageCheck(m *pubsub.Message) error {
-	var pm nats.Msg
-	if m.As(&pm) {
-		return fmt.Errorf("cast succeeded for %T, want failure", &pm)
+	var legacy *nats.Msg
+	if m.As(&legacy) {
+		return fmt.Errorf("cast succeeded for legacy %T, want failure", &legacy)
 	}
-	var ppm *nats.Msg
-	if !m.As(&ppm) {
-		return fmt.Errorf("cast failed for %T", &ppm)
+	var msg jetstream.Msg
+	if !m.As(&msg) {
+		return fmt.Errorf("cast failed for %T", &msg)
 	}
+
 	return nil
 }
 
@@ -194,7 +203,7 @@ func (natsAsTest) BeforeSend(as func(interface{}) bool) error {
 }
 
 func (natsAsTest) AfterSend(as func(interface{}) bool) error {
-	var ack *nats.PubAck
+	var ack *jetstream.PubAck
 	if !as(&ack) {
 		return fmt.Errorf("cast failed for %T", &ack)
 	}
@@ -211,11 +220,13 @@ func TestConformancePush(t *testing.T) {
 	drivertest.RunConformanceTests(t, newHarnessPush, asTests)
 }
 
-// Distinct payloads ensure the second receive cannot pass by replaying the first publish.
+// Keep an explicit legacy client on the other side of the modern driver.
+// Distinct payloads prevent the second receive from replaying the first publish.
 func TestInteropWithDirectNATS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn := startHarness(t, SubscriptionModePull).js
+	h := startHarness(t, SubscriptionModePull)
+	conn := h.modern
 	topic := t.Name()
 	body := []byte("hello")
 	const consumer = "consumer"
@@ -226,10 +237,15 @@ func TestInteropWithDirectNATS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pt.Shutdown(ctx)
-	nsub, err := conn.SubscribeSync(topic)
+	legacy, err := h.nc.JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
+	nsub, err := legacy.SubscribeSync(topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nsub.Unsubscribe()
 	if err = pt.Send(ctx, &pubsub.Message{Body: body}); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +264,7 @@ func TestInteropWithDirectNATS(t *testing.T) {
 	}
 	defer ps.Shutdown(ctx)
 	body = []byte("reply")
-	_, err = conn.Publish(topic, body)
+	_, err = legacy.Publish(topic, body, nats.Context(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,133 +279,146 @@ func TestInteropWithDirectNATS(t *testing.T) {
 }
 
 func TestErrorCode(t *testing.T) {
-	ctx := context.Background()
-	dh, err := newHarness(ctx, t)
+	h := startHarness(t, SubscriptionModePull)
+	dt, err := openTopic(h.modern, t.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dh.Close()
-	h := dh.(*harness)
-
-	// Topics
-	const subject = "bar"
-
-	if err = createStreamIfNotExists(h.js, subject); err != nil {
-		t.Fatalf("creating stream failed: %v", err)
-	}
-
-	dt, err := openTopic(h.js, subject)
+	defer dt.Close()
+	pull, err := openSubscription(h.modern, t.Name(), &SubscriptionOptions{Mode: SubscriptionModePull})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if gce := dt.ErrorCode(nil); gce != gcerrors.OK {
-		t.Fatalf("Expected %v, got %v", gcerrors.OK, gce)
-	}
-	if gce := dt.ErrorCode(context.Canceled); gce != gcerrors.Canceled {
-		t.Fatalf("Expected %v, got %v", gcerrors.Canceled, gce)
-	}
-	if gce := dt.ErrorCode(nats.ErrBadSubject); gce != gcerrors.FailedPrecondition {
-		t.Fatalf("Expected %v, got %v", gcerrors.FailedPrecondition, gce)
-	}
-	if gce := dt.ErrorCode(nats.ErrAuthorization); gce != gcerrors.PermissionDenied {
-		t.Fatalf("Expected %v, got %v", gcerrors.PermissionDenied, gce)
-	}
-	if gce := dt.ErrorCode(nats.ErrMaxPayload); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-	if gce := dt.ErrorCode(nats.ErrReconnectBufExceeded); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-
-	// Subscriptions
-	ds, err := openSubscription(h.js, subject, &SubscriptionOptions{})
+	defer pull.Close()
+	push, err := openSubscription(h.modern, t.Name(), &SubscriptionOptions{Mode: SubscriptionModePush, PushOptions: PushSubscriptionOptions{DeliveryGroup: "workers"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gce := ds.ErrorCode(nil); gce != gcerrors.OK {
-		t.Fatalf("Expected %v, got %v", gcerrors.OK, gce)
-	}
-	if gce := ds.ErrorCode(context.Canceled); gce != gcerrors.Canceled {
-		t.Fatalf("Expected %v, got %v", gcerrors.Canceled, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrBadSubject); gce != gcerrors.FailedPrecondition {
-		t.Fatalf("Expected %v, got %v", gcerrors.FailedPrecondition, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrBadSubscription); gce != gcerrors.NotFound {
-		t.Fatalf("Expected %v, got %v", gcerrors.NotFound, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrTypeSubscription); gce != gcerrors.FailedPrecondition {
-		t.Fatalf("Expected %v, got %v", gcerrors.FailedPrecondition, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrAuthorization); gce != gcerrors.PermissionDenied {
-		t.Fatalf("Expected %v, got %v", gcerrors.PermissionDenied, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrMaxMessages); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrSlowConsumer); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-	if gce := ds.ErrorCode(nats.ErrTimeout); gce != gcerrors.DeadlineExceeded {
-		t.Fatalf("Expected %v, got %v", gcerrors.DeadlineExceeded, gce)
-	}
+	defer push.Close()
 
-	// Queue Subscription
-	qs, err := openSubscription(h.js, subject, &SubscriptionOptions{PushOptions: PushSubscriptionOptions{DeliveryGroup: t.Name()}, Mode: SubscriptionModePush})
+	for _, tc := range []struct {
+		err        error
+		topic, sub gcerrors.ErrorCode
+	}{
+		{nil, gcerrors.OK, gcerrors.OK},
+		{context.Canceled, gcerrors.Canceled, gcerrors.Canceled},
+		{context.DeadlineExceeded, gcerrors.DeadlineExceeded, gcerrors.DeadlineExceeded},
+		{nats.ErrTimeout, gcerrors.DeadlineExceeded, gcerrors.DeadlineExceeded},
+		{nats.ErrAuthorization, gcerrors.PermissionDenied, gcerrors.PermissionDenied},
+		{nats.ErrBadSubject, gcerrors.FailedPrecondition, gcerrors.FailedPrecondition},
+		{nats.ErrNoResponders, gcerrors.FailedPrecondition, gcerrors.FailedPrecondition},
+		{errNotInitialized, gcerrors.NotFound, gcerrors.NotFound},
+		{nats.ErrInvalidMsg, gcerrors.InvalidArgument, gcerrors.Unknown},
+		{jetstream.ErrNoStreamResponse, gcerrors.NotFound, gcerrors.Unknown},
+		{nats.ErrMaxPayload, gcerrors.ResourceExhausted, gcerrors.Unknown},
+		{nats.ErrReconnectBufExceeded, gcerrors.ResourceExhausted, gcerrors.Unknown},
+		{jetstream.ErrStreamNotFound, gcerrors.Unknown, gcerrors.NotFound},
+		{jetstream.ErrConsumerDeleted, gcerrors.Unknown, gcerrors.NotFound},
+		{jetstream.ErrConsumerNotFound, gcerrors.Unknown, gcerrors.NotFound},
+		{&jetstream.APIError{Code: 404, ErrorCode: jetstream.JSErrCodeConsumerNotFound}, gcerrors.Unknown, gcerrors.NotFound},
+		{nats.ErrBadSubscription, gcerrors.Unknown, gcerrors.NotFound},
+		{nats.ErrTypeSubscription, gcerrors.Unknown, gcerrors.FailedPrecondition},
+		{nats.ErrHeadersNotSupported, gcerrors.Unknown, gcerrors.FailedPrecondition},
+		{nats.ErrBadHeaderMsg, gcerrors.InvalidArgument, gcerrors.FailedPrecondition},
+		{nats.ErrMaxMessages, gcerrors.Unknown, gcerrors.ResourceExhausted},
+		{nats.ErrSlowConsumer, gcerrors.Unknown, gcerrors.ResourceExhausted},
+		{jetstream.ErrMaxBytesExceeded, gcerrors.Unknown, gcerrors.ResourceExhausted},
+		{errors.New("unknown"), gcerrors.Unknown, gcerrors.Unknown},
+	} {
+		t.Run(fmt.Sprint(tc.err), func(t *testing.T) {
+			for _, d := range []struct {
+				name string
+				code func(error) gcerrors.ErrorCode
+				want gcerrors.ErrorCode
+			}{
+				{"topic", dt.ErrorCode, tc.topic}, {"pull", pull.ErrorCode, tc.sub}, {"push", push.ErrorCode, tc.sub},
+			} {
+				for _, err := range errorVariants(tc.err) {
+					if got := d.code(err); got != d.want {
+						t.Errorf("%s ErrorCode(%v) = %v, want %v", d.name, err, got, d.want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func errorVariants(err error) []error {
+	if err == nil {
+		return []error{nil}
+	}
+	return []error{err, fmt.Errorf("operation: %w", err)}
+}
+
+func TestErrorAs(t *testing.T) {
+	h := startHarness(t, SubscriptionModePull)
+	topic, err := OpenTopic(h.modern, t.Name(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gce := qs.ErrorCode(nil); gce != gcerrors.OK {
-		t.Fatalf("Expected %v, got %v", gcerrors.OK, gce)
+	defer topic.Shutdown(t.Context())
+	sub, err := OpenPullSubscription(h.modern, t.Name(), "", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if gce := qs.ErrorCode(context.Canceled); gce != gcerrors.Canceled {
-		t.Fatalf("Expected %v, got %v", gcerrors.Canceled, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrBadSubject); gce != gcerrors.FailedPrecondition {
-		t.Fatalf("Expected %v, got %v", gcerrors.FailedPrecondition, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrBadSubscription); gce != gcerrors.NotFound {
-		t.Fatalf("Expected %v, got %v", gcerrors.NotFound, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrTypeSubscription); gce != gcerrors.FailedPrecondition {
-		t.Fatalf("Expected %v, got %v", gcerrors.FailedPrecondition, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrAuthorization); gce != gcerrors.PermissionDenied {
-		t.Fatalf("Expected %v, got %v", gcerrors.PermissionDenied, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrMaxMessages); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrSlowConsumer); gce != gcerrors.ResourceExhausted {
-		t.Fatalf("Expected %v, got %v", gcerrors.ResourceExhausted, gce)
-	}
-	if gce := qs.ErrorCode(nats.ErrTimeout); gce != gcerrors.DeadlineExceeded {
-		t.Fatalf("Expected %v, got %v", gcerrors.DeadlineExceeded, gce)
+	defer sub.Shutdown(t.Context())
+	api := &jetstream.APIError{Code: 409, Description: "conflict"}
+	for name, extract := range map[string]func(error, any) bool{"topic": topic.ErrorAs, "subscription": sub.ErrorAs} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				err  error
+				want *jetstream.APIError
+			}{
+				{api, api}, {jetstream.ErrConsumerNotFound, jetstream.ErrConsumerNotFound.APIError()},
+				{nats.ErrTimeout, nil}, {jetstream.ErrConsumerDeleted, nil}, {nil, nil},
+			} {
+				for _, err := range errorVariants(tc.err) {
+					var got *jetstream.APIError
+					if ok := extract(err, &got); ok != (tc.want != nil) || got != tc.want {
+						t.Errorf("ErrorAs(%v) = (%v, %v), want %v", err, got, ok, tc.want)
+					}
+				}
+			}
+			for _, target := range []any{new(string), new(error), new(jetstream.APIError)} {
+				if extract(api, target) {
+					t.Errorf("accepted unsupported target %T", target)
+				}
+			}
+		})
 	}
 }
 
 func BenchmarkNatsPubSub(b *testing.B) {
-	ctx := context.Background()
-
-	h := startHarness(b, SubscriptionModePull)
-	dt, cleanup, err := h.CreateTopic(ctx, b.Name())
-	if err != nil {
-		b.Fatal(err)
+	for _, mode := range []SubscriptionMode{SubscriptionModePull, SubscriptionModePush} {
+		b.Run(mode.String(), func(b *testing.B) {
+			h := startHarness(b, mode)
+			subject := streamTopicNameReplacer.Replace(b.Name())
+			topic, err := OpenTopic(h.modern, subject, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := topic.Shutdown(b.Context()); err != nil {
+					b.Error(err)
+				}
+			}()
+			var sub *pubsub.Subscription
+			if mode == SubscriptionModePull {
+				sub, err = OpenPullSubscription(h.modern, subject, "", nil)
+			} else {
+				sub, err = OpenPushSubscription(h.modern, subject, nil)
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := sub.Shutdown(b.Context()); err != nil {
+					b.Error(err)
+				}
+			}()
+			drivertest.RunBenchmarks(b, topic, sub)
+		})
 	}
-	defer cleanup()
-	ds, cleanup, err := h.CreateSubscription(ctx, dt, b.Name())
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer cleanup()
-
-	topic := pubsub.NewTopic(dt, nil)
-	defer topic.Shutdown(ctx)
-	sub := pubsub.NewSubscription(ds, recvBatcherOpts, nil)
-	defer sub.Shutdown(ctx)
-
-	drivertest.RunBenchmarks(b, topic, sub)
 }
 
 func testURLMux(t *testing.T, h *harness) *pubsub.URLMux {
@@ -468,7 +497,7 @@ func TestOpenSubscriptionFromURL(t *testing.T) {
 		{URL: "natsjs://mytopic?durablename=durable1"},
 	}
 
-	if err = createStreamIfNotExists(dh.(*harness).js, "mytopic"); err != nil {
+	if _, err = createTestStream(ctx, dh.(*harness).modern, "mytopic"); err != nil {
 		t.Fatalf("creating stream failed: %v", err)
 	}
 	for _, test := range tests {
@@ -482,37 +511,156 @@ func TestOpenSubscriptionFromURL(t *testing.T) {
 	}
 }
 
-func createStreamIfNotExists(js nats.JetStreamContext, testName string) error {
-	_, err := js.StreamInfo(testName)
-	if err != nil {
-		if !errors.Is(err, nats.ErrStreamNotFound) {
-			return err
-		}
-		_, err = js.AddStream(&nats.StreamConfig{Name: testName, Subjects: []string{testName}, Storage: nats.MemoryStorage})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+func createTestStream(ctx context.Context, js jetstream.JetStream, name string) (jetstream.Stream, error) {
+	return js.CreateStream(ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}, Storage: jetstream.MemoryStorage})
 }
 
-func TestDefaultOpenerErrors(t *testing.T) {
-	t.Setenv("NATS_SERVER_URL", "")
-	if _, err := new(defaultURLOpener).defaultOpener(); err == nil {
-		t.Fatal("missing server URL accepted")
+// Look up the consumer afresh so the assertions observe broker state
+// independently of the driver's local consumer handle.
+func (h *harness) consumerInfo(ctx context.Context, stream, name string) (*jetstream.ConsumerInfo, error) {
+	if h.mode == SubscriptionModePush {
+		consumer, err := h.modern.PushConsumer(ctx, stream, name)
+		if err != nil {
+			return nil, err
+		}
+		return consumer.CachedInfo(), nil
 	}
+	consumer, err := h.modern.Consumer(ctx, stream, name)
+	if err != nil {
+		return nil, err
+	}
+	return consumer.CachedInfo(), nil
+}
+
+func TestDefaultOpenerRetry(t *testing.T) {
 	opts := gnatsd.DefaultTestOptions
 	opts.Host = "127.0.0.1"
 	opts.Port = -1
 	opts.JetStream = false
 	s := gnatsd.RunServer(&opts)
 	defer s.Shutdown()
-	t.Setenv("NATS_SERVER_URL", s.ClientURL())
-	o := new(defaultURLOpener)
-	if opener, err := o.defaultOpener(); err == nil || opener != nil {
-		t.Fatalf("server without JetStream returned %v, %v", opener, err)
+	h := startHarness(t, SubscriptionModePull)
+	for _, tc := range []struct{ name, url string }{
+		{"missing_url", ""},
+		{"dial_failure", "nats://127.0.0.1:65536"},
+		{"jetstream_disabled", s.ClientURL()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := new(defaultURLOpener)
+			t.Cleanup(func() {
+				if o.conn != nil {
+					o.conn.Close()
+				}
+			})
+			t.Setenv("NATS_SERVER_URL", tc.url)
+			if opener, err := o.defaultOpener(t.Context()); err == nil || opener != nil {
+				t.Fatalf("first open returned %v, %v", opener, err)
+			}
+			if tc.name == "jetstream_disabled" {
+				deadline := time.Now().Add(2 * time.Second)
+				for s.NumClients() != 0 {
+					if time.Now().After(deadline) {
+						t.Fatal("failed account check left connection open")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+
+			t.Setenv("NATS_SERVER_URL", h.s.ClientURL())
+			first, err := o.defaultOpener(t.Context())
+			if err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if _, err := first.JetStream.AccountInfo(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// Once initialized, a later environment change must not replace the connection.
+			t.Setenv("NATS_SERVER_URL", "")
+			if again, err := o.defaultOpener(t.Context()); err != nil || again != first {
+				t.Fatalf("successful opener was not reused: %v", err)
+			}
+		})
 	}
-	if o.conn == nil || !o.conn.IsClosed() {
-		t.Fatal("failed account check left connection open")
+}
+
+func TestDefaultOpenerConcurrent(t *testing.T) {
+	h := startHarness(t, SubscriptionModePull)
+	mux := testURLMux(t, h)
+	address := "natsjs://" + t.Name()
+	connections := func() uint64 {
+		t.Helper()
+		v, err := h.s.Varz(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.TotalConnections
+	}
+	before := connections()
+	const callers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for i := range callers {
+		wg.Go(func() {
+			<-start
+			if i%2 == 0 {
+				topic, err := mux.OpenTopic(ctx, address)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := topic.Shutdown(ctx); err != nil {
+					t.Error(err)
+				}
+			} else {
+				sub, err := mux.OpenSubscription(ctx, address)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := sub.Shutdown(ctx); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if got := connections() - before; got != 1 {
+		t.Fatalf("concurrent opens established %d connections, want 1", got)
+	}
+}
+
+func TestDefaultOpenerCanceled(t *testing.T) {
+	h := startHarness(t, SubscriptionModePull)
+	mux := testURLMux(t, h)
+	address := "natsjs://" + t.Name()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	before, err := h.s.Varz(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := mux.OpenTopic(ctx, address)
+	if topic != nil {
+		topic.Shutdown(t.Context())
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled open returned %v", err)
+	}
+	after, err := h.s.Varz(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.TotalConnections != before.TotalConnections {
+		t.Fatal("canceled open dialed the server")
+	}
+	topic, err = mux.OpenTopic(t.Context(), address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := topic.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

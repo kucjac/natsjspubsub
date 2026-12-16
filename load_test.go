@@ -42,15 +42,15 @@ func TestSustained(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			h := startHarness(t, mode)
 			subject := streamTopicNameReplacer.Replace(t.Name())
-			topic, err := OpenTopic(h.js, subject, nil)
+			topic, err := OpenTopic(h.modern, subject, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var sub *pubsub.Subscription
 			if mode == SubscriptionModePull {
-				sub, err = OpenPullSubscription(h.js, subject, "sustained", &SubscriptionOptions{PullOptions: PullSubscriptionOptions{MaxRequestBatch: 32}})
+				sub, err = OpenPullSubscription(h.modern, subject, "sustained", &SubscriptionOptions{PullOptions: PullSubscriptionOptions{MaxRequestBatch: 32}})
 			} else {
-				sub, err = OpenPushSubscription(h.js, subject, &SubscriptionOptions{DurableName: "sustained"})
+				sub, err = OpenPushSubscription(h.modern, subject, &SubscriptionOptions{DurableName: "sustained"})
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -134,7 +134,7 @@ func TestSustained(t *testing.T) {
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
 			for {
-				info, err := h.js.ConsumerInfo(subject, "sustained")
+				info, err := h.consumerInfo(ctx, subject, "sustained")
 				if err != nil {
 					t.Fatal(err)
 				}

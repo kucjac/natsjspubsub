@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"gocloud.dev/pubsub"
 )
 
@@ -90,7 +91,7 @@ func TestJetStreamCluster(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer nc.Close()
-			js, err := nc.JetStream(nats.MaxWait(500 * time.Millisecond))
+			modern, err := jetstream.New(nc)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,9 +105,38 @@ func TestJetStreamCluster(t *testing.T) {
 			})
 			const stream, durable = "events", "reader"
 			clusterEventually(t, ctx, "R3 file stream creation", func() bool {
-				_, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{stream}, Storage: nats.FileStorage, Replicas: 3})
+				requestCtx, requestCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				defer requestCancel()
+				_, err := modern.CreateStream(requestCtx, jetstream.StreamConfig{Name: stream, Subjects: []string{stream}, Storage: jetstream.FileStorage, Replicas: 3})
 				return err == nil
 			})
+			// Each management observation retains the original bounded request
+			// timeout, including during quorum loss. Lookup returns fresh info.
+			streamInfo := func() (*jetstream.StreamInfo, error) {
+				requestCtx, requestCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				defer requestCancel()
+				observed, err := modern.Stream(requestCtx, stream)
+				if err != nil {
+					return nil, err
+				}
+				return observed.CachedInfo(), nil
+			}
+			consumerInfo := func() (*jetstream.ConsumerInfo, error) {
+				requestCtx, requestCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				defer requestCancel()
+				if scenario.push {
+					observed, err := modern.PushConsumer(requestCtx, stream, durable)
+					if err != nil {
+						return nil, err
+					}
+					return observed.CachedInfo(), nil
+				}
+				observed, err := modern.Consumer(requestCtx, stream, durable)
+				if err != nil {
+					return nil, err
+				}
+				return observed.CachedInfo(), nil
+			}
 			var sub *pubsub.Subscription
 			opts := &SubscriptionOptions{DurableName: durable, AckWait: 2 * time.Second}
 			if scenario.loseQuorum {
@@ -115,9 +145,9 @@ func TestJetStreamCluster(t *testing.T) {
 				opts.AckWait = 30 * time.Second
 			}
 			if scenario.push {
-				sub, err = OpenPushSubscription(js, stream, opts)
+				sub, err = OpenPushSubscription(modern, stream, opts)
 			} else {
-				sub, err = OpenPullSubscription(js, stream, durable, opts)
+				sub, err = OpenPullSubscription(modern, stream, durable, opts)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -129,20 +159,20 @@ func TestJetStreamCluster(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			var si *nats.StreamInfo
-			var ci *nats.ConsumerInfo
+			var si *jetstream.StreamInfo
+			var ci *jetstream.ConsumerInfo
 			clusterEventually(t, ctx, "stream and consumer R3 quorum", func() bool {
-				si, err = js.StreamInfo(stream)
+				si, err = streamInfo()
 				if err != nil {
 					return false
 				}
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				if err != nil {
 					return false
 				}
-				return si.Config.Storage == nats.FileStorage && si.Config.Replicas == 3 && clusterCurrent(si.Cluster, "", 3) && clusterCurrent(ci.Cluster, "", 3)
+				return si.Config.Storage == jetstream.FileStorage && si.Config.Replicas == 3 && clusterCurrent(si.Cluster, "", 3) && clusterCurrent(ci.Cluster, "", 3)
 			})
-			topic, err := OpenTopic(js, stream, nil)
+			topic, err := OpenTopic(modern, stream, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -167,12 +197,12 @@ func TestJetStreamCluster(t *testing.T) {
 			publish("acked")
 			receive("acked").Ack()
 			clusterEventually(t, ctx, "first ack replicated", func() bool {
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				return err == nil && ci.AckFloor.Stream == 1 && ci.NumAckPending == 0
 			})
 			publish("unacked")
 			pending := receive("unacked")
-			var native *nats.Msg
+			var native jetstream.Msg
 			if !pending.As(&native) {
 				t.Fatal("native message unavailable")
 			}
@@ -181,10 +211,10 @@ func TestJetStreamCluster(t *testing.T) {
 				t.Fatal(err)
 			}
 			clusterEventually(t, ctx, "unacked delivery replicated", func() bool {
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				return err == nil && ci.Delivered.Stream == 2 && ci.NumAckPending == 1 && clusterCurrent(ci.Cluster, "", 3)
 			})
-			si, err = js.StreamInfo(stream)
+			si, err = streamInfo()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -200,7 +230,7 @@ func TestJetStreamCluster(t *testing.T) {
 			}()
 			if !scenario.push {
 				clusterEventually(t, ctx, "pull request registered before failover", func() bool {
-					info, err := js.ConsumerInfo(stream, durable)
+					info, err := consumerInfo()
 					return err == nil && info.NumWaiting > 0
 				})
 			}
@@ -225,7 +255,7 @@ func TestJetStreamCluster(t *testing.T) {
 				if err := nc.FlushTimeout(time.Second); err != nil {
 					t.Fatal(err)
 				}
-				if isolated, err := js.ConsumerInfo(stream, durable); err == nil && isolated.Cluster != nil && isolated.Cluster.Leader != "" {
+				if isolated, err := consumerInfo(); err == nil && isolated.Cluster != nil && isolated.Cluster.Leader != "" {
 					t.Fatalf("isolated consumer still reports leader %s", isolated.Cluster.Leader)
 				}
 				select {
@@ -257,11 +287,11 @@ func TestJetStreamCluster(t *testing.T) {
 				}
 			}
 			clusterEventually(t, ctx, "surviving stream and consumer quorum", func() bool {
-				si, err = js.StreamInfo(stream)
+				si, err = streamInfo()
 				if err != nil {
 					return false
 				}
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				if err != nil {
 					return false
 				}
@@ -287,7 +317,7 @@ func TestJetStreamCluster(t *testing.T) {
 			}
 			redelivered.Ack()
 			clusterEventually(t, ctx, "redelivery ack committed after failover", func() bool {
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				return err == nil && ci.AckFloor.Stream == 2 && ci.NumAckPending == 0
 			})
 			// Release the original Go Cloud message only after the redelivery ack
@@ -313,11 +343,11 @@ func TestJetStreamCluster(t *testing.T) {
 				}
 			}
 			clusterEventually(t, ctx, "final ack and replicated stream state", func() bool {
-				ci, err = js.ConsumerInfo(stream, durable)
+				ci, err = consumerInfo()
 				if err != nil {
 					return false
 				}
-				si, err = js.StreamInfo(stream)
+				si, err = streamInfo()
 				return err == nil && si.State.Msgs == 3 && ci.AckFloor.Stream == 3 && ci.NumAckPending == 0 && ci.NumPending == 0
 			})
 			if scenario.loseQuorum {
@@ -328,11 +358,11 @@ func TestJetStreamCluster(t *testing.T) {
 				configs[2].Routes = configs[1].Routes // Bootstrap through the surviving node.
 				nodes[2] = startClusterNode(t, configs[2])
 				clusterEventually(t, ctx, "all three stream and consumer replicas current", func() bool {
-					si, err := js.StreamInfo(stream)
+					si, err := streamInfo()
 					if err != nil || !clusterCurrent(si.Cluster, "", 3) {
 						return false
 					}
-					ci, err := js.ConsumerInfo(stream, durable)
+					ci, err := consumerInfo()
 					return err == nil && clusterCurrent(ci.Cluster, "", 3) && ci.AckFloor.Stream == 3 && ci.NumAckPending == 0
 				})
 			}
@@ -356,7 +386,7 @@ func startClusterNode(t *testing.T, opts *server.Options) *server.Server {
 
 // A current leader plus current replicas must form the requested quorum. A
 // stopped peer can remain in the configured R3 group, but cannot count as live.
-func clusterCurrent(info *nats.ClusterInfo, stopped string, want int) bool {
+func clusterCurrent(info *jetstream.ClusterInfo, stopped string, want int) bool {
 	if info == nil || info.Leader == "" || info.Leader == stopped || len(info.Replicas) != 2 {
 		return false
 	}

@@ -18,15 +18,22 @@
 //
 // Create a stream covering the subject before sending or receiving messages.
 // Use [OpenTopic], [OpenPullSubscription] or [OpenPushSubscription] with a
-// JetStream context from an existing NATS connection. Shut down the topic
+// client from [jetstream.New] on an existing NATS connection. Shut down the topic
 // and subscription before closing the connection.
 //
 // # URLs
 //
 // A blank import registers the natsjs scheme with [pubsub.DefaultURLMux].
 // Set NATS_SERVER_URL before opening the first URL. The default opener
-// initializes a shared connection once and caches any initialization error.
+// shares the first successful connection. After an initialization failure,
+// the next open reads NATS_SERVER_URL again and retries.
 // Use [URLOpener] to supply your own connection and subscription defaults.
+//
+// # Publishing
+//
+// Each topic defaults to 10 concurrent publishes. Set MaxPublishConcurrency
+// in [TopicOptions] or use maxpublishconcurrency on a topic URL. A zero
+// value selects the default. Concurrent sends can arrive out of order.
 //
 // # Delivery
 //
@@ -40,13 +47,29 @@
 // [pubsub.Subscription.Receive] and [pubsub.Subscription.Shutdown]. A lost
 // acknowledgment reply can leave the outcome uncertain.
 //
+// # Metadata
+//
+// [MetadataEncodingAuto] marks escaped metadata on publish and reads
+// unmarked native NATS headers literally. Use [MetadataEncodingNative]
+// to send literal headers or [MetadataEncodingLegacy] to read escaped
+// v0.1.0 messages. Set metadataencoding on either URL or configure
+// [TopicOptions] and [SubscriptionOptions] independently.
+//
 // # Native types
 //
 // Pass a pointer to a variable of the following type to the corresponding
 // As method or callback:
 //
-//   - Topic.As: nats.JetStream
-//   - Subscription.As: *nats.Subscription
-//   - Message.As and Message.BeforeSend: *nats.Msg
-//   - Message.AfterSend: *nats.PubAck
+//   - Topic.As: jetstream.JetStream
+//   - Topic.ErrorAs and Subscription.ErrorAs: *jetstream.APIError
+//   - Subscription.As: jetstream.Consumer (pull) or jetstream.PushConsumer (push)
+//   - Message.As: jetstream.Msg
+//   - Message.BeforeSend: *nats.Msg
+//   - Message.AfterSend: *jetstream.PubAck
+//
+// As and the send callbacks return false for unsupported or nil targets.
+// ErrorAs follows Go Cloud's separate requirement for a non-nil pointer.
+// BeforeSend sees the encoded message. An error from BeforeSend prevents
+// publication. AfterSend runs after JetStream acknowledges the publish.
+// Its error is returned by Send even though the broker accepted the message.
 package natsjspubsub

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // SubscriptionMode selects how a JetStream subscription receives messages.
@@ -44,9 +46,28 @@ func (m *SubscriptionMode) FromString(s string) error {
 	return nil
 }
 
-// TopicOptions is reserved for options when opening a JetStream topic.
-// Its zero value and a nil *TopicOptions are both accepted.
+// MetadataEncoding selects how Go Cloud metadata maps to NATS headers.
+// Publishers and subscribers choose their encodings independently.
+type MetadataEncoding string
+
+const (
+	// MetadataEncodingAuto marks query-escaped metadata on send and decodes
+	// only marked messages on receipt. Unmarked headers are read literally.
+	MetadataEncodingAuto MetadataEncoding = ""
+	// MetadataEncodingNative sends and receives literal NATS headers.
+	MetadataEncodingNative MetadataEncoding = "native"
+	// MetadataEncodingLegacy writes unmarked query-escaped metadata and
+	// decodes even unmarked headers, for compatibility with v0.1.0.
+	MetadataEncodingLegacy MetadataEncoding = "legacy"
+)
+
+// TopicOptions configures a JetStream topic. A nil pointer selects defaults.
 type TopicOptions struct {
+	// MaxPublishConcurrency limits concurrent sends per topic. Zero uses
+	// the default of 10. Negative values are invalid.
+	MaxPublishConcurrency int
+	// MetadataEncoding defaults to [MetadataEncodingAuto].
+	MetadataEncoding MetadataEncoding
 }
 
 type (
@@ -55,11 +76,14 @@ type (
 	// Existing bound consumers retain their delivery policy and cursor.
 	// Set only the options for the selected Mode. The other options must be zero.
 	SubscriptionOptions struct {
+		// MetadataEncoding defaults to [MetadataEncodingAuto].
+		MetadataEncoding MetadataEncoding
 		// DurableName names a durable consumer. When creating a consumer, an empty
 		// name creates an ephemeral consumer unless a push DeliveryGroup supplies
 		// the default durable name.
 		// OpenPullSubscription uses its durableName argument instead of this field.
 		// When Bind is set, a nonempty name must match Bind.Consumer.
+		// An existing consumer must have exactly one filter matching the requested subject.
 		DurableName string
 		// AckWait is the server acknowledgment timeout before redelivery.
 		// Zero leaves the NATS default unchanged. Negative durations are invalid.
@@ -78,10 +102,10 @@ type (
 		Mode SubscriptionMode
 		// BindStream selects the stream for consumer creation or lookup. Nil or
 		// an empty Stream allows lookup by subject. It cannot be combined with Bind.
-		// See nats.BindStream.
+		// A nonempty stream skips subject lookup.
 		BindStream *BindStreamOption
 		// Bind attaches to an existing consumer without creating one. Nil allows
-		// consumer creation. It cannot be combined with BindStream. See nats.Bind.
+		// consumer creation. It cannot be combined with BindStream.
 		Bind *BindOption
 		// PullOptions configures pull delivery and must be zero in push mode.
 		PullOptions PullSubscriptionOptions
@@ -94,6 +118,7 @@ type (
 		Stream string
 	}
 	// BindOption identifies an existing stream and consumer. Both fields are required.
+	// The consumer's only filter must equal the subscription subject.
 	BindOption struct {
 		// Stream names the existing stream.
 		Stream string
@@ -103,10 +128,14 @@ type (
 )
 
 // Validate checks option values and combinations. A nil receiver is valid.
-// Server constraints and compatibility with an existing consumer are checked when opening.
+// NATS checks stream and consumer name syntax, server constraints and
+// compatibility with an existing consumer when the subscription opens.
 func (s *SubscriptionOptions) Validate() error {
 	if s == nil {
 		return nil
+	}
+	if err := s.MetadataEncoding.validate(); err != nil {
+		return err
 	}
 	if s.AckWait < 0 {
 		return errors.New("natsjspubsub: AckWait cannot be negative")
@@ -131,29 +160,15 @@ func (s *SubscriptionOptions) Validate() error {
 		return errors.New("natsjspubsub: subscription option StartTime should be paired with the StartAt = StartPositionTimeStart")
 	}
 
-	if s.DurableName != "" {
-		if strings.ContainsAny(s.DurableName, ".*>") {
-			return errors.New("natsjspubsub: subscription option DurableName cannot contain '.', '*', '>'")
-		}
-	}
-
-	if s.BindStream != nil {
-		if s.BindStream.Stream != "" && strings.ContainsAny(s.BindStream.Stream, ".*>") {
-			return errors.New("natsjspubsub: subscription option BindStream cannot contain '.', '*', '>'")
-		}
-	}
 	if s.Bind != nil {
 		if s.BindStream != nil {
 			return errors.New("natsjspubsub: subscription options BindStream and Bind cannot be used together")
 		}
-		if s.Bind.Stream == "" || s.Bind.Consumer == "" {
-			return errors.New("natsjspubsub: subscription option Bind requires both Stream and Consumer")
+		if s.Bind.Stream == "" {
+			return jetstream.ErrStreamNameRequired
 		}
-		if strings.ContainsAny(s.Bind.Stream, ".*>") {
-			return errors.New("natsjspubsub: subscription option Bind cannot contain '.', '*', '>'")
-		}
-		if strings.ContainsAny(s.Bind.Consumer, ".*>") {
-			return errors.New("natsjspubsub: subscription option Bind cannot contain '.', '*', '>'")
+		if s.Bind.Consumer == "" {
+			return jetstream.ErrInvalidConsumerName
 		}
 		if s.DurableName != "" && s.Bind.Consumer != s.DurableName {
 			return errors.New("natsjspubsub: subscription option Bind Consumer should be the same as DurableName if it is provided")
@@ -189,7 +204,8 @@ type PullSubscriptionOptions struct {
 	// Negative values are invalid.
 	MaxRequestBatch int
 	// MaxRequestBytes limits bytes per fetch and sets the consumer maximum request
-	// bytes. Zero leaves both limits unset. Negative values are invalid.
+	// bytes. Zero inherits an existing consumer's byte limit, if any.
+	// Byte-limited pulls request one message at a time. Negative values are invalid.
 	MaxRequestBytes int
 }
 
@@ -210,7 +226,7 @@ type PushSubscriptionOptions struct {
 	// An empty value lets the NATS client choose an inbox for a new consumer.
 	DeliverySubject string
 	// DeliveryGroup distributes messages among subscribers in the same queue group.
-	// If DurableName is empty, NATS uses this group as the durable name.
+	// If DurableName is empty, the driver uses this group as the durable name.
 	// An empty value creates an ordinary push subscription.
 	DeliveryGroup string
 	// IdleHeartbeat requests server heartbeats when no messages are available.
